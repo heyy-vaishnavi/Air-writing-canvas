@@ -1,0 +1,10 @@
+@'
+venv/
+.venv/
+__pycache__/
+*.pyc
+aircanvas.log
+exports/
+sessions/
+saved_drawings/
+'@ | Set-Content -Path .gitignore
