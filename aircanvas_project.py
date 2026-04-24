@@ -17,9 +17,9 @@ import mediapipe as mp
 import numpy as np
 
 
-APP_NAME = "Vayu Lekhak"
-WINDOW_NAME = "Vayu Lekhak - Camera"
-CANVAS_NAME = "Vayu Lekhak - Whiteboard"
+APP_NAME = "Air Writing Canvas"
+WINDOW_NAME = "Air Writing Canvas - Camera"
+CANVAS_NAME = "Air Writing Canvas - Whiteboard"
 
 
 @dataclass
@@ -60,7 +60,7 @@ class SessionData:
     active_page: int
 
 
-class VayuLekhakApp:
+class AirWritingCanvasApp:
     RIGHT_ARROW_KEYS = {2555904, 65363}
     LEFT_ARROW_KEYS = {2424832, 65361}
     CTRL_N_KEYS = {14}
@@ -111,6 +111,13 @@ class VayuLekhakApp:
         self.undo_hold_delay = 0.45
         self.undo_gesture_start: Optional[float] = None
 
+        self._cache_invalidated = True
+        self.cached_canvas: Optional[np.ndarray] = None
+        self.cached_template_bg: Optional[np.ndarray] = None
+        self.cached_page_idx = -1
+        self.cached_strokes_count = 0
+        self.cached_template: Optional[str] = None
+
         self.hover_target: Optional[str] = None
         self.hover_frames = 0
         self.hover_threshold = 7
@@ -157,6 +164,7 @@ class VayuLekhakApp:
         self.brush_size = snap["brush_size"]
         self.current_stroke = None
         self.last_point = None
+        self._cache_invalidated = True
 
     def push_undo(self) -> None:
         self.undo_stack.append(self.snapshot())
@@ -211,12 +219,14 @@ class VayuLekhakApp:
     def clear_page(self) -> None:
         self.push_undo()
         self.current_page().strokes.clear()
+        self._cache_invalidated = True
 
     def change_template(self) -> None:
         self.push_undo()
         page = self.current_page()
         idx = self.templates.index(page.template)
         page.template = self.templates[(idx + 1) % len(self.templates)]
+        self._cache_invalidated = True
 
     def add_page(self) -> None:
         self.push_undo()
@@ -275,20 +285,37 @@ class VayuLekhakApp:
         canvas[mask > 0] = template_bg[mask > 0]
 
     def render_canvas(self, show_cursor: bool = True) -> np.ndarray:
-        canvas = np.ones((self.cfg.height, self.cfg.width, 3), dtype=np.uint8) * 255
         page = self.current_page()
-        self.draw_template(canvas, page.template)
-        template_bg = canvas.copy()
 
-        for stroke in page.strokes:
+        # Check if we need to do a full redraw
+        if (getattr(self, "_cache_invalidated", True) or 
+            getattr(self, "cached_canvas", None) is None or 
+            getattr(self, "cached_page_idx", -1) != self.active_page or 
+            getattr(self, "cached_strokes_count", -1) > len(page.strokes) or
+            getattr(self, "cached_template", None) != page.template):
+            
+            self.cached_canvas = np.ones((self.cfg.height, self.cfg.width, 3), dtype=np.uint8) * 255
+            self.draw_template(self.cached_canvas, page.template)
+            self.cached_template_bg = self.cached_canvas.copy()
+            self.cached_page_idx = self.active_page
+            self.cached_strokes_count = 0
+            self.cached_template = page.template
+            self._cache_invalidated = False
+
+        # Draw any new committed strokes incrementally
+        while self.cached_strokes_count < len(page.strokes):
+            stroke = page.strokes[self.cached_strokes_count]
             if stroke.tool == "eraser":
-                self.apply_eraser_stroke(canvas, template_bg, stroke)
+                self.apply_eraser_stroke(self.cached_canvas, self.cached_template_bg, stroke)
             else:
-                self.render_stroke(canvas, stroke)
+                self.render_stroke(self.cached_canvas, stroke)
+            self.cached_strokes_count += 1
+            
+        canvas = self.cached_canvas.copy()
 
         if self.current_stroke is not None:
             if self.current_stroke.tool == "eraser":
-                self.apply_eraser_stroke(canvas, template_bg, self.current_stroke)
+                self.apply_eraser_stroke(canvas, self.cached_template_bg, self.current_stroke)
             else:
                 self.render_stroke(canvas, self.current_stroke)
 
@@ -350,42 +377,58 @@ class VayuLekhakApp:
         return folder
 
     def load_latest_session(self) -> Optional[Path]:
-        folders = sorted([p for p in self.save_dir.glob("session_*") if p.is_dir()], key=lambda p: p.name)
+        folders = sorted(
+            [p for p in self.save_dir.glob("session_*") if p.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         if not folders:
             return None
 
-        latest = folders[-1]
-        session_path = latest / "session.json"
-        if not session_path.exists():
-            return None
+        autosave_folders = [p for p in folders if p.name.endswith("_autosave")]
+        manual_folders = [p for p in folders if not p.name.endswith("_autosave")]
+        candidate_folders = autosave_folders if autosave_folders else manual_folders
 
-        with open(session_path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
+        for folder in candidate_folders:
+            session_path = folder / "session.json"
+            if not session_path.exists():
+                continue
 
-        pages: List[Page] = []
-        for p in payload.get("pages", []):
-            strokes: List[Stroke] = []
-            for s in p.get("strokes", []):
-                points = [(int(x), int(y)) for x, y in s.get("points", [])]
-                color_list = s.get("color", [0, 0, 0])
-                stroke = Stroke(
-                    tool=s.get("tool", "pen"),
-                    color=(int(color_list[0]), int(color_list[1]), int(color_list[2])),
-                    size=int(s.get("size", self.brush_size)),
-                    points=points,
-                )
-                strokes.append(stroke)
-            pages.append(Page(template=p.get("template", "blank"), strokes=strokes))
+            try:
+                with open(session_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                continue
 
-        if not pages:
-            pages = [Page()]
+            pages: List[Page] = []
+            try:
+                for p in payload.get("pages", []):
+                    strokes: List[Stroke] = []
+                    for s in p.get("strokes", []):
+                        points = [(int(x), int(y)) for x, y in s.get("points", [])]
+                        color_list = s.get("color", [0, 0, 0])
+                        stroke = Stroke(
+                            tool=s.get("tool", "pen"),
+                            color=(int(color_list[0]), int(color_list[1]), int(color_list[2])),
+                            size=int(s.get("size", self.brush_size)),
+                            points=points,
+                        )
+                        strokes.append(stroke)
+                    pages.append(Page(template=p.get("template", "blank"), strokes=strokes))
+            except (TypeError, ValueError, IndexError):
+                continue
 
-        self.push_undo()
-        self.pages = pages
-        self.active_page = min(int(payload.get("active_page", 0)), len(self.pages) - 1)
-        self.current_stroke = None
-        self.last_point = None
-        return latest
+            if not pages:
+                pages = [Page()]
+
+            self.push_undo()
+            self.pages = pages
+            self.active_page = min(int(payload.get("active_page", 0)), len(self.pages) - 1)
+            self.current_stroke = None
+            self.last_point = None
+            return folder
+
+        return None
 
     def get_finger_states(self, hand_landmarks) -> List[int]:
         lm = hand_landmarks.landmark
@@ -415,15 +458,15 @@ class VayuLekhakApp:
             )
             x += w + gap
 
-        add("CLEAR", 92, "clear")
-        add("UNDO", 86, "undo")
-        add("REDO", 86, "redo")
-        add("SAVE", 86, "save")
-        add("SESSION", 110, "session")
-        add("LOAD", 86, "load")
-        add("TEMPLATE", 120, "template")
-        add("-", 38, "brush_down")
-        add("+", 38, "brush_up")
+        add("CLEAR", 92, "clear", (48, 70, 170))
+        add("UNDO", 86, "undo", (72, 72, 72))
+        add("REDO", 86, "redo", (72, 72, 72))
+        add("SAVE", 86, "save", (56, 126, 56))
+        add("SESSION", 110, "session", (98, 78, 36))
+        add("LOAD", 86, "load", (110, 60, 20))
+        add("TEMPLATE", 120, "template", (112, 56, 110))
+        add("-", 38, "brush_down", (65, 65, 65))
+        add("+", 38, "brush_up", (65, 65, 65))
 
         self.ui_height = max(self.cfg.ui_height, y + button_h + 10)
         return buttons
@@ -439,12 +482,15 @@ class VayuLekhakApp:
             self.redo()
             return "Redo"
         if action == "save":
+            self.end_stroke()
             p = self.save_export_png()
             return f"Exported {p.name}"
         if action == "session":
+            self.end_stroke()
             p = self.save_session(autosave=False)
             return f"Session saved: {p.name}"
         if action == "load":
+            self.end_stroke()
             p = self.load_latest_session()
             return "No session found" if p is None else f"Loaded: {p.name}"
         if action == "template":
@@ -473,14 +519,34 @@ class VayuLekhakApp:
         return ""
 
     def draw_ui(self, preview: np.ndarray, status: str, buttons: List[dict]) -> None:
-        cv2.rectangle(preview, (0, 0), (self.cfg.width, self.ui_height), (38, 38, 38), -1)
+        # Soft translucent toolbar over camera preview for better readability.
+        toolbar = preview.copy()
+        cv2.rectangle(toolbar, (0, 0), (self.cfg.width, self.ui_height), (24, 32, 44), -1)
+        cv2.addWeighted(toolbar, 0.8, preview, 0.2, 0, preview)
+        cv2.line(preview, (0, self.ui_height), (self.cfg.width, self.ui_height), (0, 185, 255), 2, cv2.LINE_AA)
 
         for b in buttons:
             x1, y1, x2, y2 = b["rect"]
             color = b["color"]
-            cv2.rectangle(preview, (x1, y1), (x2, y2), color, -1)
-            txt_col = (255, 255, 255) if sum(color) < 420 else (20, 20, 20)
-            cv2.putText(preview, b["label"], (x1 + 8, y2 - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.44, txt_col, 1, cv2.LINE_AA)
+            hovered = b["action"] == self.hover_target
+            fill = tuple(min(255, c + 34) for c in color) if hovered else color
+            border_col = (255, 255, 255) if hovered else (20, 20, 20)
+
+            cv2.rectangle(preview, (x1, y1), (x2, y2), fill, -1)
+            cv2.rectangle(preview, (x1, y1), (x2, y2), border_col, 1, cv2.LINE_AA)
+
+            progress = 0.0
+            if hovered and self.hover_threshold > 0:
+                progress = min(1.0, self.hover_frames / float(self.hover_threshold))
+            if progress > 0:
+                pw = max(1, int((x2 - x1) * progress))
+                cv2.rectangle(preview, (x1, y2 - 5), (x1 + pw, y2 - 1), (0, 220, 255), -1)
+
+            txt_col = (255, 255, 255) if sum(fill) < 420 else (20, 20, 20)
+            (tw, th), _ = cv2.getTextSize(b["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+            tx = x1 + ((x2 - x1) - tw) // 2
+            ty = y1 + ((y2 - y1) + th) // 2
+            cv2.putText(preview, b["label"], (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.48, txt_col, 1, cv2.LINE_AA)
 
         self.draw_color_legend(preview)
 
@@ -490,27 +556,33 @@ class VayuLekhakApp:
             f"Template: {self.current_page().template}  "
             f"Page: {self.active_page + 1}/{len(self.pages)}"
         )
+        status_h = 34
+        cv2.rectangle(preview, (0, self.ui_height + 1), (self.cfg.width, self.ui_height + status_h), (244, 248, 252), -1)
+        cv2.putText(preview, status, (12, self.ui_height + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (18, 18, 18), 2, cv2.LINE_AA)
+
         hud_y = self.cfg.height - 16
-        cv2.putText(preview, hud, (10, hud_y), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (30, 30, 30), 2, cv2.LINE_AA)
-        cv2.putText(preview, status, (10, self.ui_height + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (20, 20, 20), 2, cv2.LINE_AA)
+        cv2.rectangle(preview, (8, self.cfg.height - 40), (min(self.cfg.width - 8, 8 + len(hud) * 10), self.cfg.height - 6), (250, 250, 250), -1)
+        cv2.putText(preview, hud, (10, hud_y), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (25, 25, 25), 2, cv2.LINE_AA)
 
     def draw_color_legend(self, preview: np.ndarray) -> None:
         """Draw compact numbered color circles for key-based color selection."""
-        radius = 14
-        gap = 8
-        x = self.cfg.width - (len(self.palette) * (radius * 2 + gap)) - 12
+        radius = 12
+        gap = 7
+        x = self.cfg.width - (len(self.palette) * (radius * 2 + gap)) - 16
         x = max(10, x)
-        y = self.ui_height + 22
+        y = max(24, self.ui_height - 18)
 
         for i, color in enumerate(self.palette):
             key_label = str((i + 1) % 10)  # 1..9,0
             center = (x + radius, y)
             cv2.circle(preview, center, radius, color, -1, cv2.LINE_AA)
             cv2.circle(preview, center, radius, (0, 0, 0), 1, cv2.LINE_AA)
-            cv2.putText(preview, key_label, (center[0] - 5, center[1] + 5),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+            text_col = (0, 0, 0) if sum(color) > 360 else (255, 255, 255)
+            cv2.putText(preview, key_label, (center[0] - 4, center[1] + 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, text_col, 1, cv2.LINE_AA)
             if i == self.active_color_index:
-                cv2.circle(preview, center, radius + 3, (0, 0, 0), 2, cv2.LINE_AA)
+                cv2.circle(preview, center, radius + 3, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.circle(preview, center, radius + 5, (0, 0, 0), 1, cv2.LINE_AA)
             x += radius * 2 + gap
 
     def process_hover_button(self, point: Tuple[int, int], buttons: List[dict]) -> Optional[str]:
@@ -809,7 +881,7 @@ class VayuLekhakApp:
 
 
 def parse_args() -> AppConfig:
-    parser = argparse.ArgumentParser(description="Vayu Lekhak: gesture-powered real-world whiteboard")
+    parser = argparse.ArgumentParser(description="Air Writing Canvas: gesture-powered real-world whiteboard")
     parser.add_argument("--camera-index", type=int, default=0)
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--height", type=int, default=640)
@@ -830,7 +902,7 @@ def parse_args() -> AppConfig:
 
 def main() -> None:
     cfg = parse_args()
-    app = VayuLekhakApp(cfg)
+    app = AirWritingCanvasApp(cfg)
     app.run()
 
 
